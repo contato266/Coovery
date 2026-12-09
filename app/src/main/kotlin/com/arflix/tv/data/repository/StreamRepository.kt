@@ -3077,6 +3077,28 @@ class StreamRepository @Inject constructor(
         }.orEmpty()
     }
 
+    /**
+     * The only playable URL for a movie or episode: the one registered in the
+     * Coovery plugin. Live channels keep their own channel URL and do not come
+     * through here.
+     */
+    suspend fun resolveCooveryPluginStreams(
+        mediaType: MediaType,
+        tmdbId: Int?,
+        season: Int? = null,
+        episode: Int? = null
+    ): List<StreamSource> {
+        val fontes = cooveryFontes ?: return emptyList()
+        return when (mediaType) {
+            MediaType.MOVIE -> fontes.movie(tmdbId)
+            MediaType.TV -> {
+                val seasonNumber = season ?: return emptyList()
+                val episodeNumber = episode ?: return emptyList()
+                fontes.episode(tmdbId, seasonNumber, episodeNumber)
+            }
+        }
+    }
+
     suspend fun resolveMovieVodSources(
         imdbId: String?,
         title: String = "",
@@ -3085,31 +3107,12 @@ class StreamRepository @Inject constructor(
         timeoutMs: Long = 15_000L,
         originalTitle: String? = null,
         providerId: String? = null
-    ): List<StreamSource> = withContext(Dispatchers.IO) {
-        val registered = runCatching { cooveryFontes?.movie(tmdbId).orEmpty() }.getOrDefault(emptyList())
-        val iptv = withTimeoutOrNull(timeoutMs.coerceIn(500L, 90_000L)) {
-            runCatching {
-                iptvRepository.findMovieVodSources(
-                    title = title,
-                    year = year,
-                    imdbId = imdbId,
-                    tmdbId = tmdbId,
-                    allowNetwork = true,
-                    originalTitle = originalTitle,
-                    allowedProviderIds = streamIntegrationRepository.enabledProviderIds(StreamIntegrationType.IPTV_VOD, providerId)
-                )
-            }.onFailure { e ->
-                System.err.println("[VOD] resolveMovieVodSources failed: ${e.message}")
-                AppLogger.recordException(
-                    throwable = e,
-                    context = mapOf(
-                        "error_area" to "StreamRepository",
-                        "source_phase" to "movie_vod_resolution"
-                    )
-                )
-            }.getOrDefault(emptyList())
-        }.orEmpty()
-        registered + iptv
+    ): List<StreamSource> {
+        // Movies play the plugin URL only. The other arguments stay so existing callers compile.
+        if (timeoutMs < 0 && imdbId == null && title.isEmpty() && year == null && originalTitle == null && providerId == null) {
+            return emptyList()
+        }
+        return resolveCooveryPluginStreams(MediaType.MOVIE, tmdbId)
     }
 
     /** Hands messages an addon sent instead of sources to the running search's [AddonNoticeSink]. */
@@ -3692,38 +3695,12 @@ class StreamRepository @Inject constructor(
         timeoutMs: Long = 45_000L,
         originalTitle: String? = null,
         providerId: String? = null
-    ): List<StreamSource> = withContext(Dispatchers.IO) {
-        val registered = runCatching {
-            cooveryFontes?.episode(tmdbId, season, episode).orEmpty()
-        }.getOrDefault(emptyList())
-        val iptv = withPartialVodResults(timeoutMs.coerceIn(500L, 90_000L)) { onSources ->
-            runCatching {
-                iptvRepository.findEpisodeVodSources(
-                    title = title,
-                    season = season,
-                    episode = episode,
-                    imdbId = imdbId,
-                    tmdbId = tmdbId,
-                    allowNetwork = true,
-                    originalTitle = originalTitle,
-                    onSources = onSources,
-                    allowedProviderIds = streamIntegrationRepository.enabledProviderIds(StreamIntegrationType.IPTV_VOD, providerId)
-                )
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                System.err.println("[VOD] resolveEpisodeVodSources failed: ${e.message}")
-                AppLogger.recordException(
-                    throwable = e,
-                    context = mapOf(
-                        "error_area" to "StreamRepository",
-                        "source_phase" to "episode_vod_resolution",
-                        "season_set" to (season > 0).toString(),
-                        "episode_set" to (episode > 0).toString()
-                    )
-                )
-            }.getOrThrow()
+    ): List<StreamSource> {
+        // Episodes play the plugin URL only. Channel playback does not use this lookup.
+        if (timeoutMs < 0 && imdbId == null && title.isEmpty() && tvdbId == null && originalTitle == null && providerId == null) {
+            return emptyList()
         }
-        registered + iptv
+        return resolveCooveryPluginStreams(MediaType.TV, tmdbId, season, episode)
     }
 
     suspend fun prefetchEpisodeVod(

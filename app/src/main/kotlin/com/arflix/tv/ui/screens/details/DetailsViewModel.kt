@@ -881,6 +881,21 @@ class DetailsViewModel @Inject constructor(
                 _uiState.value = baseState
 
                 launch {
+                    if (!isCurrentRequest()) return@launch
+                    val pluginSeason = if (mediaType == MediaType.TV) (initialSeason ?: 1) else null
+                    val pluginEpisode = if (mediaType == MediaType.TV) (initialEpisode ?: 1) else null
+                    runCatching {
+                        val streams = streamRepository.resolveCooveryPluginStreams(
+                            mediaType = mediaType,
+                            tmdbId = mediaId,
+                            season = pluginSeason,
+                            episode = pluginEpisode
+                        )
+                        prewarmVisibleStreams(streams)
+                    }
+                }
+
+                launch {
                     val externalRatings = runCatching {
                         mdbListRepository.getExternalRatings(mediaType, mediaId)
                     }.getOrDefault(emptyList())
@@ -2027,69 +2042,15 @@ class DetailsViewModel @Inject constructor(
         val requestMediaType = currentMediaType
         val requestMediaId = currentMediaId
         prefetchJob = viewModelScope.launch {
+            if (YouTubeCollection.videoIdFromMetaId(imdbId) != null) return@launch
             runCatching {
-                if (requestMediaType == MediaType.MOVIE) {
-                    launch {
-                        streamRepository.resolveMovieHomeServerSources(
-                            imdbId = imdbId,
-                            title = _uiState.value.item?.title.orEmpty(),
-                            year = _uiState.value.item?.year?.toIntOrNull(),
-                            tmdbId = requestMediaId,
-                            timeoutMs = 5_000L
-                        )
-                    }
-                    streamRepository.resolveMovieStreamsProgressive(
-                        imdbId = imdbId,
-                        title = _uiState.value.item?.title.orEmpty(),
-                        year = _uiState.value.item?.year?.toIntOrNull(),
-                        nativeType = mediaRepository.addonNativeType(currentMediaId)
-                    ).collect { progressive ->
-                        prewarmVisibleStreams(
-                            sortPlayableStreamsFirst(
-                                progressive.streams
-                                    .filter { !it.url.isNullOrBlank() && !it.url.orEmpty().startsWith("magnet:", ignoreCase = true) }
-                                    .distinctBy(::providerScopedStreamIdentity)
-                            )
-                        )
-                    }
-                } else if (season != null && episode != null) {
-                    launch {
-                        streamRepository.resolveEpisodeHomeServerSources(
-                            imdbId = imdbId,
-                            season = season,
-                            episode = episode,
-                            title = _uiState.value.item?.title.orEmpty(),
-                            tmdbId = requestMediaId,
-                            tvdbId = _uiState.value.tvdbId,
-                            timeoutMs = 5_000L
-                        )
-                    }
-                    val prefetchAirDate = _uiState.value.episodes
-                        .firstOrNull { it.seasonNumber == season && it.episodeNumber == episode }
-                        ?.airDate?.takeIf { it.isNotBlank() }
-                    streamRepository.resolveEpisodeStreamsProgressive(
-                        imdbId = imdbId,
-                        season = season,
-                        episode = episode,
-                        tmdbId = currentMediaId,
-                        tvdbId = _uiState.value.tvdbId,
-                        genreIds = _uiState.value.item?.genreIds ?: emptyList(),
-                        originalLanguage = _uiState.value.item?.originalLanguage,
-                        title = _uiState.value.item?.title ?: "",
-                        airDate = prefetchAirDate,
-                        nativeType = mediaRepository.addonNativeType(currentMediaId)
-                    ).collect { progressive ->
-                        prewarmVisibleStreams(
-                            sortPlayableStreamsFirst(
-                                progressive.streams
-                                    .filter { !it.url.isNullOrBlank() && !it.url.orEmpty().startsWith("magnet:", ignoreCase = true) }
-                                    .distinctBy(::providerScopedStreamIdentity)
-                            )
-                        )
-                    }
-                } else {
-                    null
-                }
+                val streams = streamRepository.resolveCooveryPluginStreams(
+                    mediaType = requestMediaType,
+                    tmdbId = requestMediaId,
+                    season = if (requestMediaType == MediaType.TV) season else null,
+                    episode = if (requestMediaType == MediaType.TV) episode else null
+                )
+                prewarmVisibleStreams(streams)
             }
         }
     }
@@ -2239,6 +2200,36 @@ class DetailsViewModel @Inject constructor(
                     currentMediaId == requestMediaId
             }
             if (!isCurrentRequest()) return@launch
+
+            val metaId = imdbId ?: _uiState.value.imdbId
+            val isYouTubeCatalog = YouTubeCollection.videoIdFromMetaId(metaId) != null
+            if (!isYouTubeCatalog && (requestMediaType == MediaType.MOVIE || requestMediaType == MediaType.TV)) {
+                val season = identity?.tmdbSeason
+                    ?: if (requestMediaType == MediaType.TV) _uiState.value.playTmdbSeason else null
+                val episode = identity?.tmdbEpisode
+                    ?: if (requestMediaType == MediaType.TV) _uiState.value.playTmdbEpisode else null
+                val pluginStreams = streamRepository.resolveCooveryPluginStreams(
+                    mediaType = requestMediaType,
+                    tmdbId = requestMediaId,
+                    season = season,
+                    episode = episode
+                )
+                if (!isCurrentRequest()) return@launch
+                _uiState.value = _uiState.value.copy(
+                    isLoadingStreams = false,
+                    completedAddons = 1,
+                    totalAddons = 1,
+                    streams = pluginStreams,
+                    addonNotices = emptyList(),
+                    streamsEpisodeIdentity = identity,
+                    pluginScrapersLoading = false,
+                    loadingPluginNames = emptySet(),
+                    hasStreamingAddons = pluginStreams.isNotEmpty(),
+                    streamSearchStartTime = System.currentTimeMillis()
+                )
+                prewarmVisibleStreams(pluginStreams)
+                return@launch
+            }
 
             var resolvedImdbId: String? = null
             try {

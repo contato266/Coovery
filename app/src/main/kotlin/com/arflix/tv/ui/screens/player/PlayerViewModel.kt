@@ -999,8 +999,48 @@ class PlayerViewModel @Inject constructor(
                 subtitlePreloadComplete = normalizeLanguage(preferredSub).isBlank()
             )
 
-            val providedIsMagnet = providedStreamUrl?.startsWith("magnet:", ignoreCase = true) == true
-            val providedStreamCandidate = providedStreamUrl
+            // Movies and series start from the plugin URL only. A live channel keeps
+            // the channel URL it was opened with and never waits on this lookup.
+            val pluginCatalog = !currentIsLiveStreamPlayback &&
+                !isYouTubeVideo() &&
+                (mediaType == MediaType.MOVIE || mediaType == MediaType.TV)
+            val pluginStream = if (pluginCatalog) {
+                _uiState.value = _uiState.value.copy(
+                    isLoadingStreams = true,
+                    sourceSearchActive = true,
+                    streamLoadPhase = PlayerMessage.Res(R.string.player_phase_preparing_stream)
+                )
+                val found = streamRepository.resolveCooveryPluginStreams(
+                    mediaType = mediaType,
+                    tmdbId = mediaId,
+                    season = seasonNumber,
+                    episode = episodeNumber
+                )
+                val requested = providedStreamUrl?.trim().orEmpty()
+                val chosen = (found.firstOrNull { it.url?.trim() == requested } ?: found.firstOrNull())
+                    ?.takeIf { !it.url.isNullOrBlank() }
+                if (chosen == null) {
+                    _uiState.value = _uiState.value.copy(
+                        isLoading = false,
+                        isLoadingStreams = false,
+                        sourceSearchActive = false,
+                        streamProgress = null,
+                        streamLoadPhase = null,
+                        streams = emptyList(),
+                        error = PlayerMessage.Res(R.string.player_error_no_plugin_url)
+                    )
+                    return@launch
+                }
+                currentPreferredAddonId = chosen.addonId.ifBlank { currentPreferredAddonId }
+                currentPreferredSourceName = chosen.source.ifBlank { currentPreferredSourceName }
+                chosen
+            } else {
+                null
+            }
+            val playbackUrl = pluginStream?.url ?: providedStreamUrl
+
+            val providedIsMagnet = playbackUrl?.startsWith("magnet:", ignoreCase = true) == true
+            val providedStreamCandidate = playbackUrl
                 ?.takeUnless { providedIsMagnet }
                 ?.let { url ->
                     StreamSource(
@@ -1033,7 +1073,17 @@ class PlayerViewModel @Inject constructor(
             val effectiveProvidedStreamUrl = when {
                 preResolvedHubStream != null -> preResolvedHubStream.url
                 providedIsHubPage -> null
-                else -> providedStreamUrl
+                else -> playbackUrl
+            }
+            if (pluginStream != null && effectiveProvidedStreamUrl.isNullOrBlank()) {
+                _uiState.value = _uiState.value.copy(
+                    isLoading = false,
+                    isLoadingStreams = false,
+                    sourceSearchActive = false,
+                    streamLoadPhase = null,
+                    error = PlayerMessage.Res(R.string.player_error_open_source_failed)
+                )
+                return@launch
             }
 
             // If a playable stream URL was provided, use it directly. An unresolved HubCloud
@@ -1105,7 +1155,7 @@ class PlayerViewModel @Inject constructor(
                 _uiState.value = _uiState.value.copy(
                     isLoading = false,
                     isLoadingStreams = false,
-                    sourceSearchActive = true,
+                    sourceSearchActive = pluginStream == null,
                     streams = listOfNotNull(resolvedProvidedStream),
                     selectedStream = resolvedProvidedStream,
                     selectedStreamUrl = resolvedProvidedUrl,
@@ -1123,7 +1173,7 @@ class PlayerViewModel @Inject constructor(
                         android.util.Log.w("PlayerViewModel", "load child '$name' failed: ${e.message}")
                     }
                 }
-                launch {
+                if (pluginStream == null) launch {
                     kotlinx.coroutines.delay(1_500L)
                     runCatching {
                         populateStreamsForProvidedUrl(
@@ -1136,10 +1186,10 @@ class PlayerViewModel @Inject constructor(
                         )
                     }.onFailure(childFailed("populateStreams"))
                 }
-                // Load IPTV and home-server sources from cache in parallel so the
-                // source picker in the player shows alternatives immediately.
+                // A movie or episode already has its plugin URL. Other catalogs stay
+                // out of that playback. Live channels still collect their own source.
                 homeServerAppendJob?.cancel()
-                if (!isYouTubeVideo() && streamIntegrationRepository.isIntegrationEnabled(StreamIntegrationType.HOME_SERVER)) {
+                if (pluginStream == null && !isYouTubeVideo() && streamIntegrationRepository.isIntegrationEnabled(StreamIntegrationType.HOME_SERVER)) {
                     homeServerAppendJob = launch {
                         try {
                             runCatching {
@@ -1159,7 +1209,7 @@ class PlayerViewModel @Inject constructor(
                     }
                 }
                 vodAppendJob?.cancel()
-                if (!isYouTubeVideo() && streamIntegrationRepository.isIntegrationEnabled(StreamIntegrationType.IPTV_VOD)) {
+                if (pluginStream == null && !isYouTubeVideo() && streamIntegrationRepository.isIntegrationEnabled(StreamIntegrationType.IPTV_VOD)) {
                     vodAppendJob = launch {
                         try {
                             runCatching {

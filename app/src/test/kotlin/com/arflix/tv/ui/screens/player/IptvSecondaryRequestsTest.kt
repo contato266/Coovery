@@ -129,6 +129,7 @@ class IptvSecondaryRequestsTest {
             mediaType = MediaType.MOVIE, mediaId = 7, seasonNumber = null, episodeNumber = null,
             providedImdbId = null, providedStreamUrl = url, preferredAddonId = IptvVodSourceIds.XTREAM,
             preferredSourceName = "Movie", preferredBingeGroup = null, startPositionMs = null,
+            isLiveStreamPlayback = true,
             providedIptvSourceId = "list_a"
         )
         awaitState { it.error != null }

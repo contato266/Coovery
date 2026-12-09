@@ -4,24 +4,49 @@ import com.arflix.tv.data.model.StreamSource
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
 
 /**
- * Asks coovery.com.br for a video URL registered in the WordPress plugin.
+ * Asks coovery.com.br for the video URL registered in the WordPress plugin.
  * The site only answers when the Firebase account is signed in.
+ *
+ * The lookup is capped so playback can start within about two seconds: the
+ * Firebase token is reused, one request is shared by parallel callers, and a
+ * hit stays in memory for the next play.
  */
 @Singleton
 class CooveryFontesRepository @Inject constructor(
-    private val okHttpClient: OkHttpClient
+    okHttpClient: OkHttpClient
 ) {
+    private val fastClient: OkHttpClient = okHttpClient.newBuilder()
+        .connectTimeout(1, TimeUnit.SECONDS)
+        .readTimeout(1, TimeUnit.SECONDS)
+        .writeTimeout(1, TimeUnit.SECONDS)
+        .callTimeout(1_200, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val cache = ConcurrentHashMap<String, CachedStreams>()
+    private val gates = ConcurrentHashMap<String, Mutex>()
+
+    @Volatile
+    private var tokenCache: CachedToken? = null
+
     suspend fun movie(tmdbId: Int?): List<StreamSource> = load("movie", tmdbId, null, null)
 
     suspend fun episode(tmdbId: Int?, season: Int, episode: Int): List<StreamSource> =
@@ -37,39 +62,89 @@ class CooveryFontesRepository @Inject constructor(
         if (type == "series" && (season == null || season < 1 || episode == null || episode < 1)) {
             return emptyList()
         }
-        return withTimeoutOrNull(8_000L) {
-            withContext(Dispatchers.IO) {
-                val token = firebaseToken() ?: return@withContext emptyList()
-                val url = ENDPOINT.toHttpUrl().newBuilder()
-                    .addQueryParameter("type", type)
-                    .addQueryParameter("tmdb_id", tmdbId.toString())
-                    .apply {
-                        if (season != null && episode != null) {
-                            addQueryParameter("season", season.toString())
-                            addQueryParameter("episode", episode.toString())
-                        }
-                    }
-                    .build()
-                val request = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $token")
-                    .build()
-                runCatching {
-                    okHttpClient.newCall(request).execute().use { response ->
-                        if (!response.isSuccessful) return@use emptyList()
-                        parse(response.body?.string().orEmpty())
-                    }
-                }.getOrDefault(emptyList())
+        val key = "$type:$tmdbId:${season ?: 0}:${episode ?: 0}"
+        fresh(key)?.let { return it }
+        val gate = gates.getOrPut(key) { Mutex() }
+        return gate.withLock {
+            fresh(key)?.let { return@withLock it }
+            val result = withTimeoutOrNull(LOOKUP_BUDGET_MS) {
+                withContext(Dispatchers.IO) { fetch(type, tmdbId, season, episode) }
             }
-        }.orEmpty()
+            if (result != null) {
+                val ttl = if (result.isEmpty()) EMPTY_TTL_MS else HIT_TTL_MS
+                cache[key] = CachedStreams(System.currentTimeMillis() + ttl, result)
+            }
+            result.orEmpty()
+        }
     }
 
-    private suspend fun firebaseToken(): String? {
+    private fun fresh(key: String): List<StreamSource>? {
+        val entry = cache[key] ?: return null
+        if (entry.expiresAtMs <= System.currentTimeMillis()) {
+            cache.remove(key, entry)
+            return null
+        }
+        return entry.streams
+    }
+
+    private suspend fun fetch(
+        type: String,
+        tmdbId: Int,
+        season: Int?,
+        episode: Int?
+    ): List<StreamSource>? {
+        val token = firebaseToken(forceRefresh = false) ?: return emptyList()
+        val first = request(token, type, tmdbId, season, episode)
+        if (first is PluginHttp.Failed) return null
+        if (first !is PluginHttp.Unauthorized) return first.streams
+        tokenCache = null
+        val refreshed = firebaseToken(forceRefresh = true) ?: return emptyList()
+        val second = request(refreshed, type, tmdbId, season, episode)
+        if (second is PluginHttp.Failed) return null
+        return second.streams
+    }
+
+    private suspend fun request(
+        token: String,
+        type: String,
+        tmdbId: Int,
+        season: Int?,
+        episode: Int?
+    ): PluginHttp {
+        val url = ENDPOINT.toHttpUrl().newBuilder()
+            .addQueryParameter("type", type)
+            .addQueryParameter("tmdb_id", tmdbId.toString())
+            .apply {
+                if (season != null && episode != null) {
+                    addQueryParameter("season", season.toString())
+                    addQueryParameter("episode", episode.toString())
+                }
+            }
+            .build()
+        val callRequest = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .build()
+        val response = execute(callRequest) ?: return PluginHttp.Failed
+        if (response.code == 401) return PluginHttp.Unauthorized
+        if (response.code !in 200..299) return PluginHttp.Body(emptyList())
+        return PluginHttp.Body(parseCooveryPluginStreams(response.body))
+    }
+
+    private suspend fun firebaseToken(forceRefresh: Boolean): String? {
+        if (!forceRefresh) {
+            tokenCache?.takeIf { it.expiresAtMs - System.currentTimeMillis() > TOKEN_REFRESH_MARGIN_MS }
+                ?.let { return it.token }
+        }
         val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() ?: return null
         return suspendCancellableCoroutine { continuation ->
-            user.getIdToken(false)
+            user.getIdToken(forceRefresh)
                 .addOnSuccessListener { result ->
-                    if (continuation.isActive) continuation.resume(result.token?.takeIf { it.isNotBlank() })
+                    val token = result.token?.takeIf { it.isNotBlank() }
+                    val expires = result.expirationTimestamp.takeIf { it > 0L }
+                        ?: (System.currentTimeMillis() + TOKEN_FALLBACK_TTL_MS)
+                    if (token != null) tokenCache = CachedToken(token, expires)
+                    if (continuation.isActive) continuation.resume(token)
                 }
                 .addOnFailureListener {
                     if (continuation.isActive) continuation.resume(null)
@@ -77,29 +152,65 @@ class CooveryFontesRepository @Inject constructor(
         }
     }
 
-    private fun parse(body: String): List<StreamSource> {
-        val streams = JSONObject(body).optJSONArray("streams") ?: return emptyList()
-        return buildList {
-            for (index in 0 until streams.length()) {
-                val item = streams.optJSONObject(index) ?: continue
-                val url = item.optString("url").trim()
-                if (!url.startsWith("https://") && !url.startsWith("http://")) continue
-                val title = item.optString("title").trim().ifBlank { "Coovery" }
-                add(
-                    StreamSource(
-                        source = title,
-                        addonName = "Coovery",
-                        addonId = "coovery-fontes",
-                        quality = "",
-                        size = "",
-                        url = url
-                    )
-                )
+    private suspend fun execute(request: Request): HttpBody? = suspendCancellableCoroutine { continuation ->
+        val call = fastClient.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) continuation.resume(null)
             }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { open ->
+                    val body = HttpBody(open.code, open.body?.string().orEmpty())
+                    if (continuation.isActive) continuation.resume(body)
+                }
+            }
+        })
+    }
+
+    private data class CachedStreams(val expiresAtMs: Long, val streams: List<StreamSource>)
+    private data class CachedToken(val token: String, val expiresAtMs: Long)
+    private data class HttpBody(val code: Int, val body: String)
+    private sealed class PluginHttp {
+        abstract val streams: List<StreamSource>
+        data object Failed : PluginHttp() {
+            override val streams: List<StreamSource> = emptyList()
         }
+        data object Unauthorized : PluginHttp() {
+            override val streams: List<StreamSource> = emptyList()
+        }
+        data class Body(override val streams: List<StreamSource>) : PluginHttp()
     }
 
     private companion object {
         const val ENDPOINT = "https://coovery.com.br/wp-json/coovery/v1/stream"
+        const val LOOKUP_BUDGET_MS = 1_600L
+        const val HIT_TTL_MS = 10 * 60_000L
+        const val EMPTY_TTL_MS = 20_000L
+        const val TOKEN_REFRESH_MARGIN_MS = 60_000L
+        const val TOKEN_FALLBACK_TTL_MS = 50 * 60_000L
+    }
+}
+
+internal fun parseCooveryPluginStreams(body: String): List<StreamSource> {
+    val streams = runCatching { JSONObject(body).optJSONArray("streams") }.getOrNull() ?: return emptyList()
+    return buildList {
+        for (index in 0 until streams.length()) {
+            val item = streams.optJSONObject(index) ?: continue
+            val url = item.optString("url").trim()
+            if (!url.startsWith("https://") && !url.startsWith("http://")) continue
+            val title = item.optString("title").trim().ifBlank { "Coovery" }
+            add(
+                StreamSource(
+                    source = title,
+                    addonName = "Coovery",
+                    addonId = "coovery-fontes",
+                    quality = "",
+                    size = "",
+                    url = url
+                )
+            )
+        }
     }
 }

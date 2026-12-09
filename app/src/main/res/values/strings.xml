@@ -1328,6 +1328,7 @@
     <string name="player_error_open_source_failed">Failed to open selected source. Try another one.</string>
     <string name="player_error_no_streaming_addons">No streaming addons configured.\n\nGo to Settings → Addons to add a streaming addon, then come back and try again.</string>
     <string name="player_error_no_streams_from_addons">No streams found for this content. The addons may not have sources for this title.</string>
+    <string name="player_error_no_plugin_url">This title has no URL registered in the plugin.</string>
     <string name="player_error_no_streams_media_servers">No streams found for this content. The configured media servers may not have this title.</string>
     <string name="player_error_no_streams_other_source">No streams found for this content. Try another source or check your configured sources.</string>
     <string name="player_error_resolve_stream_failed">Failed to resolve stream. Try another source.</string>

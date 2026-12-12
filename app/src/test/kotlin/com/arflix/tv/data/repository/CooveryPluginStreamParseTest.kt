@@ -20,7 +20,8 @@ class CooveryPluginStreamParseTest {
         assertEquals(2, parsed.size)
         assertEquals("https://cdn.example/filme.mp4", parsed[0].url)
         assertEquals("Filme", parsed[0].source)
-        assertEquals("coovery-fontes", parsed[0].addonId)
+        assertEquals(CooveryFontesRepository.ADDON_ID, parsed[0].addonId)
+        assertTrue(CooveryFontesRepository.HIT_TTL_MS <= 20_000L)
         assertEquals("Coovery", parsed[1].source)
         assertTrue(parsed.all { it.url?.startsWith("http") == true })
     }

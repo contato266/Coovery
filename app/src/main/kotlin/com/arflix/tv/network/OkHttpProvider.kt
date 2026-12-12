@@ -391,6 +391,11 @@ object OkHttpProvider {
         }
     }
 
+    /** Drops idle playback sockets so the next file does not reuse a dead connection. */
+    fun evictPlaybackConnections() {
+        playbackConnectionPool.evictAll()
+    }
+
     fun setDnsProvider(provider: AppDnsProvider) {
         selectedDnsProvider = provider
         Log.i(TAG, "Using DNS provider=$provider")

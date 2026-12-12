@@ -3086,16 +3086,31 @@ class StreamRepository @Inject constructor(
         mediaType: MediaType,
         tmdbId: Int?,
         season: Int? = null,
-        episode: Int? = null
+        episode: Int? = null,
+        forceRefresh: Boolean = false
     ): List<StreamSource> {
         val fontes = cooveryFontes ?: return emptyList()
         return when (mediaType) {
-            MediaType.MOVIE -> fontes.movie(tmdbId)
+            MediaType.MOVIE -> fontes.movie(tmdbId, forceRefresh)
             MediaType.TV -> {
                 val seasonNumber = season ?: return emptyList()
                 val episodeNumber = episode ?: return emptyList()
-                fontes.episode(tmdbId, seasonNumber, episodeNumber)
+                fontes.episode(tmdbId, seasonNumber, episodeNumber, forceRefresh)
             }
+        }
+    }
+
+    /** Drops the plugin link so the next play asks coovery.com.br again. */
+    fun forgetCooveryPluginStreams(
+        mediaType: MediaType,
+        tmdbId: Int?,
+        season: Int?,
+        episode: Int?
+    ) {
+        val fontes = cooveryFontes ?: return
+        when (mediaType) {
+            MediaType.MOVIE -> fontes.forget("movie", tmdbId, null, null)
+            MediaType.TV -> fontes.forget("series", tmdbId, season, episode)
         }
     }
 
@@ -4287,6 +4302,9 @@ class StreamRepository @Inject constructor(
             return false
         }
         if (isSideEffectPronePrewarmSource(rawUrl, stream)) return false
+        // A probe opens the only connection the file will accept, or spends a
+        // one-time link, and the real play then sits until the startup timeout.
+        if (stream.addonId == CooveryFontesRepository.ADDON_ID) return false
         if (!IptvVodSourceIds.isIptvVodAddonId(stream.addonId)) return true
         return try {
             iptvRepository.isExplicitlyUnlimited(stream)

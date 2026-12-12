@@ -36,6 +36,7 @@ import com.arflix.tv.data.repository.ProfileManager
 import com.arflix.tv.data.repository.RecentPlayedSourceRepository
 import com.arflix.tv.data.repository.SkipInterval
 import com.arflix.tv.data.repository.SkipIntroRepository
+import com.arflix.tv.data.repository.CooveryFontesRepository
 import com.arflix.tv.data.repository.StreamRepository
 import com.arflix.tv.data.model.StreamIntegrationType
 import com.arflix.tv.data.model.StreamSearchMode
@@ -1014,7 +1015,8 @@ class PlayerViewModel @Inject constructor(
                     mediaType = mediaType,
                     tmdbId = mediaId,
                     season = seasonNumber,
-                    episode = episodeNumber
+                    episode = episodeNumber,
+                    forceRefresh = forceRefresh
                 )
                 val requested = providedStreamUrl?.trim().orEmpty()
                 val chosen = (found.firstOrNull { it.url?.trim() == requested } ?: found.firstOrNull())
@@ -2817,6 +2819,12 @@ class PlayerViewModel @Inject constructor(
             streamRepository.noteAddonPlaybackFailure(addonId)
         }
         val selected = _uiState.value.selectedStream
+        if (selected?.addonId == CooveryFontesRepository.ADDON_ID) {
+            streamRepository.forgetCooveryPluginStreams(
+                currentMediaType, currentMediaId, currentSeason, currentEpisode
+            )
+            streamRepository.forgetResolvedStream(selected)
+        }
         streamRepository.notePlaybackHostFailure(selected, "exo_playback_failure")
         listedSelectedStream?.takeIf { it.url != selected?.url }?.let {
             streamRepository.notePlaybackHostFailure(it, "exo_playback_failure_listed")
@@ -7666,6 +7674,10 @@ class PlayerViewModel @Inject constructor(
 
     fun reloadStreams() {
         val resumeTarget = lastKnownPositionMs.takeIf { it > 0L } ?: currentStartPositionMs
+        _uiState.value.selectedStream?.let { streamRepository.forgetResolvedStream(it) }
+        streamRepository.forgetCooveryPluginStreams(
+            currentMediaType, currentMediaId, currentSeason, currentEpisode
+        )
         mediaLoadJob?.cancel()
         _uiState.value = _uiState.value.copy(
             error = null,
@@ -7783,12 +7795,59 @@ class PlayerViewModel @Inject constructor(
             return
         }
         val stream = _uiState.value.selectedStream
+        if (stream?.addonId == CooveryFontesRepository.ADDON_ID) {
+            val resumeTarget = lastKnownPositionMs.takeIf { it > 0L } ?: currentStartPositionMs
+            replayCurrentPluginSource(resumeTarget)
+            return
+        }
         if (stream != null) {
             _uiState.value = _uiState.value.copy(error = null)
             val resumeTarget = lastKnownPositionMs.takeIf { it > 0L } ?: currentStartPositionMs
             selectStream(stream, resumeTarget)
         } else {
             reloadStreams()
+        }
+    }
+
+    /**
+     * The plugin link did not open. Ask coovery.com.br for a new one and play that,
+     * instead of repeating the link that just failed.
+     */
+    fun replayCurrentPluginSource(resumePositionMs: Long?) {
+        val type = currentMediaType
+        val id = currentMediaId
+        val season = currentSeason
+        val episode = currentEpisode
+        val previous = _uiState.value.selectedStream
+        _uiState.value = _uiState.value.copy(
+            error = null,
+            isLoading = true,
+            streamLoadPhase = PlayerMessage.Res(R.string.player_phase_preparing_stream)
+        )
+        pluginReplayJob?.cancel()
+        pluginReplayJob = viewModelScope.launch {
+            streamRepository.forgetCooveryPluginStreams(type, id, season, episode)
+            previous?.let { streamRepository.forgetResolvedStream(it) }
+            val fresh = runCatching {
+                streamRepository.resolveCooveryPluginStreams(
+                    mediaType = type,
+                    tmdbId = id,
+                    season = season,
+                    episode = episode,
+                    forceRefresh = true
+                )
+            }.getOrDefault(emptyList())
+            val chosen = fresh.firstOrNull { !it.url.isNullOrBlank() } ?: previous
+            if (chosen == null) {
+                _uiState.value = _uiState.value.copy(
+                    isLoading = false,
+                    streamLoadPhase = null,
+                    error = PlayerMessage.Res(R.string.player_error_no_plugin_url)
+                )
+                return@launch
+            }
+            streamRepository.forgetResolvedStream(chosen)
+            selectStream(chosen, resumePositionMs?.coerceAtLeast(0L))
         }
     }
 
@@ -8430,6 +8489,7 @@ class PlayerViewModel @Inject constructor(
     private var progressSaveJob: Job? = null
     private var progressSaveCompleting = false
     private var mediaLoadJob: Job? = null
+    private var pluginReplayJob: Job? = null
     private var subtitleRefreshJob: Job? = null
     private var vodAppendJob: Job? = null
     private var homeServerAppendJob: Job? = null

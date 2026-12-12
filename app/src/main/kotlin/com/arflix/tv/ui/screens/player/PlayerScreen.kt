@@ -167,6 +167,7 @@ import com.arflix.tv.ui.components.Toast
 import com.arflix.tv.ui.components.ToastType
 import com.arflix.tv.ui.components.NextEpisodeOverlay
 import com.arflix.tv.ui.components.StreamSelector
+import com.arflix.tv.data.repository.CooveryFontesRepository
 import com.arflix.tv.data.repository.addonNoticeRow
 import com.arflix.tv.data.repository.isAddonNoticeRow
 import com.arflix.tv.ui.components.WaveLoadingDots
@@ -810,6 +811,8 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     var playbackIssueReported by remember { mutableStateOf(false) }
     var startupRecoverAttempted by remember { mutableStateOf(false) }
     var startupHardFailureReported by remember { mutableStateOf(false) }
+    var pluginStartupRefreshed by remember { mutableStateOf(false) }
+    var holdPluginStartupRefresh by remember { mutableStateOf(false) }
     var startupSameSourceRetryCount by remember { mutableIntStateOf(0) }
     var startupSameSourceRefreshAttempted by remember { mutableStateOf(false) }
     var startupUrlLock by remember { mutableStateOf<String?>(null) }
@@ -2703,6 +2706,14 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
             // A background or cast reopen carries on the same source, so its errors still reach the rungs.
             val iptvVodReopening = iptvVodGate.hasPendingReopen && startupUrlLock == url
             if (!iptvVodReopening) hasPlaybackStarted = false  // Reset for new stream
+            if (holdPluginStartupRefresh) {
+                // This prepare is the automatic fresh link. Keep the "already refreshed" flag
+                // so a still-stuck file can show the error instead of fetching forever.
+                holdPluginStartupRefresh = false
+            } else if (!iptvVodReopening) {
+                pluginStartupRefreshed = false
+                startupHardFailureReported = false
+            }
             startupPhase = R.string.player_phase_loading_stream
             firstVideoFrameRendered = false
             readyPlayingSinceMs = null
@@ -2855,6 +2866,11 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
 
             // Keep the old frame visible while the next source prepares. Clearing
             // media items here created a black gap before autoplay/manual sources.
+            if (latestUiState.selectedStream?.addonId == CooveryFontesRepository.ADDON_ID) {
+                // The previous viewing leaves idle sockets in the pool. Reusing one
+                // makes the next open sit until the startup timeout.
+                com.arflix.tv.network.OkHttpProvider.evictPlaybackConnections()
+            }
             runCatching {
                 exoPlayer.playWhenReady = false
             }
@@ -3252,6 +3268,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
         playbackIssueReported = false
         startupRecoverAttempted = false
         startupHardFailureReported = false
+        pluginStartupRefreshed = false
         startupSameSourceRetryCount = 0
         startupSameSourceRefreshAttempted = false
         startupUrlLock = null
@@ -3420,14 +3437,30 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                 val iptvVodStartup = com.arflix.tv.data.model.IptvVodSourceIds.isIptvVodAddonId(
                     uiState.selectedStream?.addonId
                 )
-                // IPTV panels often take longer than an addon CDN to send the first picture.
-                // Give that file the same room the connection itself already has, instead of
-                // showing "did not start in time" while the movie is still opening.
-                val hardTimeoutMs = if (iptvVodStartup) {
-                    45_000L
-                } else {
-                    (initialBufferingTimeoutMs + if (isHeavyStartupSource) 12_000L else 8_000L)
-                        .coerceAtMost(45_000L)
+                val pluginStartup = uiState.selectedStream?.addonId == CooveryFontesRepository.ADDON_ID
+                // IPTV panels and the single plugin file often take longer than an addon CDN
+                // to send the first picture. There is no other source to switch to, so give
+                // that file room to open — including a resume, which has to read the index —
+                // instead of showing "did not start in time" while the movie is still opening.
+                val hardTimeoutMs = playbackStartupGiveUpMs(
+                    iptvVod = iptvVodStartup,
+                    solePluginSource = pluginStartup,
+                    resuming = uiState.savedPosition > 0L,
+                    heavy = isHeavyStartupSource,
+                    initialTimeoutMs = initialBufferingTimeoutMs
+                )
+                if (!startupHardFailureReported && startupBufferDuration > hardTimeoutMs &&
+                    pluginStartup && !pluginStartupRefreshed
+                ) {
+                    pluginStartupRefreshed = true
+                    holdPluginStartupRefresh = true
+                    streamSelectedTime = System.currentTimeMillis()
+                    startupRecoverAttempted = false
+                    playbackStartupDiag(
+                        "plugin startup refresh elapsedMs=$startupBufferDuration state=${exoPlayer.playbackState}"
+                    )
+                    viewModel.replayCurrentPluginSource(uiState.savedPosition)
+                    continue
                 }
                 if (!startupHardFailureReported && startupBufferDuration > hardTimeoutMs) {
                     playbackStartupDiag(

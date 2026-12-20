@@ -19,6 +19,9 @@ class PlaybackBufferProfileTest {
         assertEquals(phone.maxBufferMs, profile.maxBufferMs)
         assertEquals(phone.targetBufferBytes, profile.targetBufferBytes)
         assertEquals(phone.bufferForPlaybackMs, profile.bufferForPlaybackMs)
+        assertEquals(phone.aheadBufferMs, profile.aheadBufferMs)
+        assertTrue(profile.aheadBufferMs >= 45_000)
+        assertTrue(profile.hardBufferBytes >= profile.targetBufferBytes)
     }
 
     @Test
@@ -68,5 +71,15 @@ class PlaybackBufferProfileTest {
         val profile = buildPlaybackBufferProfile(1024, isLowRamDevice = false, isTvDevice = true)
         assertTrue(profile.prioritizeTimeOverSizeThresholds)
         assertEquals(20_000, profile.backBufferMs)
+    }
+
+    @Test
+    fun `movie playback keeps a forward window after play starts`() {
+        val phone = buildPlaybackBufferProfile(512, isLowRamDevice = false, isTvDevice = false)
+        val lowRam = buildPlaybackBufferProfile(192, isLowRamDevice = true, isTvDevice = true)
+        assertTrue(phone.aheadBufferMs >= phone.minBufferMs)
+        assertTrue(lowRam.aheadBufferMs >= 25_000)
+        assertTrue(lowRam.hardBufferBytes < phone.hardBufferBytes)
+        assertTrue(phone.bufferForPlaybackMs <= 350)
     }
 }

@@ -6453,7 +6453,8 @@ class PlayerViewModel @Inject constructor(
             url,
             _uiState.value.selectedStream?.behaviorHints?.proxyHeaders?.request.orEmpty(),
             allowSpotSampling = !currentIsLiveStreamPlayback &&
-                !IptvVodSourceIds.isIptvVodAddonId(_uiState.value.selectedStream?.addonId)
+                !IptvVodSourceIds.isIptvVodAddonId(_uiState.value.selectedStream?.addonId) &&
+                _uiState.value.selectedStream?.addonId != CooveryFontesRepository.ADDON_ID
         )
     }
 
@@ -6631,6 +6632,10 @@ class PlayerViewModel @Inject constructor(
             }
             return
         }
+        // A plugin movie or episode is often served by a host that accepts one
+        // connection. The index range reads would interrupt that download, and the
+        // picture then freezes after the short startup buffer is gone.
+        if (_uiState.value.selectedStream?.addonId == CooveryFontesRepository.ADDON_ID) return
         startSubtitleIndexPrefetch(url, headers, onlyForAutoScan)
     }
 
@@ -6641,6 +6646,8 @@ class PlayerViewModel @Inject constructor(
 
     /** At a limit of 1 the index's range reads would compete with the one stream the account may hold. */
     private suspend fun subtitleIndexAllowed(): Boolean {
+        // Plugin movies and episodes keep the only download on the picture itself.
+        if (_uiState.value.selectedStream?.addonId == CooveryFontesRepository.ADDON_ID) return false
         val stream = _uiState.value.selectedStream?.takeIf { IptvVodSourceIds.isIptvVodAddonId(it.addonId) } ?: return true
         // A null policy is No limit or an unresolvable owner, and both stay as they are today.
         return runCatching {

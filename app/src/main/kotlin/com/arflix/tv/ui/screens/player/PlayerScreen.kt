@@ -1317,17 +1317,21 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     }
 
     val exoPlayer = remember(isConstrainedPlaybackDevice, preferExtensionDecoder, playbackBufferProfile, isTvPlaybackDevice) {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                playbackBufferProfile.minBufferMs,
-                playbackBufferProfile.maxBufferMs,
-                playbackBufferProfile.bufferForPlaybackMs,
-                playbackBufferProfile.bufferForPlaybackAfterRebufferMs
-            )
-            .setTargetBufferBytes(playbackBufferProfile.targetBufferBytes)
-            .setPrioritizeTimeOverSizeThresholds(playbackBufferProfile.prioritizeTimeOverSizeThresholds)
-            .setBackBuffer(playbackBufferProfile.backBufferMs, playbackBufferProfile.prioritizeTimeOverSizeThresholds)
-            .build()
+        val loadControl = VodAheadLoadControl(
+            delegate = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    playbackBufferProfile.minBufferMs,
+                    playbackBufferProfile.maxBufferMs,
+                    playbackBufferProfile.bufferForPlaybackMs,
+                    playbackBufferProfile.bufferForPlaybackAfterRebufferMs
+                )
+                .setTargetBufferBytes(playbackBufferProfile.targetBufferBytes)
+                .setPrioritizeTimeOverSizeThresholds(playbackBufferProfile.prioritizeTimeOverSizeThresholds)
+                .setBackBuffer(playbackBufferProfile.backBufferMs, playbackBufferProfile.prioritizeTimeOverSizeThresholds)
+                .build(),
+            aheadBufferUs = playbackBufferProfile.aheadBufferMs * 1_000L,
+            hardBufferBytes = playbackBufferProfile.hardBufferBytes,
+        )
 
         ExoPlayer.Builder(context)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
@@ -7375,7 +7379,9 @@ internal data class PlaybackBufferProfile(
     val bufferForPlaybackAfterRebufferMs: Int,
     val targetBufferBytes: Int,
     val backBufferMs: Int,
-    val prioritizeTimeOverSizeThresholds: Boolean
+    val prioritizeTimeOverSizeThresholds: Boolean,
+    val aheadBufferMs: Int,
+    val hardBufferBytes: Int,
 )
 
 /**
@@ -7439,6 +7445,21 @@ internal fun buildPlaybackBufferProfile(
         heapMb <= 768 -> 5_000
         else -> 20_000
     }
+    // Play starts on a short buffer. After that the loader keeps filling this window
+    // so the picture does not catch the download and freeze a minute later.
+    val aheadBufferMs = when {
+        isLowRamDevice || heapMb <= 256 -> 25_000
+        heapMb <= 384 -> 35_000
+        heapMb <= 512 -> 45_000
+        else -> 60_000
+    }
+    val hardMb = when {
+        isLowRamDevice || heapMb <= 256 -> 96
+        heapMb <= 384 -> 160
+        heapMb <= 512 -> 256
+        heapMb <= 768 -> 320
+        else -> 420
+    }
 
     return PlaybackBufferProfile(
         minBufferMs = minBufferMs,
@@ -7447,7 +7468,9 @@ internal fun buildPlaybackBufferProfile(
         bufferForPlaybackAfterRebufferMs = rebufferMs,
         targetBufferBytes = targetMb * 1024 * 1024,
         backBufferMs = backBufferMs,
-        prioritizeTimeOverSizeThresholds = !isLowRamDevice && heapMb > 768
+        prioritizeTimeOverSizeThresholds = !isLowRamDevice && heapMb > 768,
+        aheadBufferMs = aheadBufferMs,
+        hardBufferBytes = hardMb * 1024 * 1024,
     )
 }
 
